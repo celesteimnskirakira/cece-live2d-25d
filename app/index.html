@@ -1,0 +1,1050 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cece · Nano Banana 3 Layers → Live2D + 2.5D Depth (V2)</title>
+<link rel="icon" href="data:,">
+<style>
+  html,body{margin:0;height:100%;background:#1b1418;overflow:hidden}
+  body{display:flex;align-items:center;justify-content:center;font-family:"Helvetica Neue",Helvetica,Arial,sans-serif}
+  #stage{width:min(100vw,177.78vh);height:min(56.25vw,100vh);display:block;cursor:crosshair}
+  #hud{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);display:flex;gap:6px;padding:6px;
+       background:rgba(255,246,240,.88);border-radius:999px;box-shadow:0 6px 24px rgba(60,10,30,.25);backdrop-filter:blur(6px)}
+  #hud button{border:0;border-radius:999px;padding:9px 16px;font:600 14px/1 inherit;font-family:inherit;color:#5a1838;background:transparent;cursor:pointer}
+  #hud button.on{background:#e8508a;color:#fff}
+  #hud button:hover:not(.on){background:rgba(232,80,138,.15)}
+  body.clean #hud{display:none}
+</style>
+</head>
+<body>
+<canvas id="stage" width="1920" height="1080"></canvas>
+<div id="hud">
+  <button data-mode="live" class="on">Live 2.5D</button>
+  <button data-mode="char">Char 3D Stack</button>
+  <button data-mode="scene">2.5D Scene Stack</button>
+  <button data-mode="perception">Perception</button>
+  <button data-mode="reel">Auto Reel (24s)</button>
+  <button id="skel" data-toggle="skel" title="Skeleton & cloth mesh overlay (S)">Skeleton</button>
+</div>
+<script>
+(() => {
+'use strict';
+const W = 1920, H = 1080, F = 950, REEL_LEN = 24;
+const canvas = document.getElementById('stage');
+const mainCtx = canvas.getContext('2d');
+let ctx = mainCtx;                              // swapped to offscreen contexts for 3D plate rendering
+const params = new URLSearchParams(location.search);
+if (params.get('clean') === '1') document.body.classList.add('clean');
+let mode = params.get('mode') || 'live';
+
+// ---------- math ----------
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+const lerp = (a, b, t) => a + (b - a) * t;
+const ease = t => { t = clamp(t); return t * t * (3 - 2 * t); };
+const easeIO = t => { t = clamp(t); return t < .5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2; };
+const win = (t, a, b, fi = .4, fo = .4) => ease((t - a) / fi) * (1 - ease((t - (b - fo)) / fo));
+const hash = n => { const s = Math.sin(n * 127.1 + 311.7) * 43758.5453; return s - Math.floor(s); };
+const DEG = Math.PI / 180;
+// piecewise keyframe track: [[t, v], ...] eased between keys
+function track(t, keys) {
+  if (t <= keys[0][0]) return keys[0][1];
+  for (let i = 1; i < keys.length; i++) if (t <= keys[i][0]) {
+    const [t0, v0] = keys[i - 1], [t1, v1] = keys[i];
+    return lerp(v0, v1, easeIO((t - t0) / (t1 - t0)));
+  }
+  return keys[keys.length - 1][1];
+}
+
+// ---------- assets ----------
+const HL = '../hero/layers/', SL = '../scene/layers/', HP = '../hero/perception/';
+const HERO_KEYS = ['P01L_thigh_shin', 'P01L_boot_foot', 'P01R_thigh_shin', 'P01R_boot_foot', 'P02_cloak_body', 'P03a_left_sleeve', 'P03b_left_hand', 'P04a_right_sleeve_back', 'P05_magic_staff', 'P07_face_base_clean',
+  'P04b_right_hand_front', 'P06_collar_bow', 'P11a_hat_back', 'P11b_hat_front', 'P07_head_neck_hair', 'P09_face_blink',
+  'P08_face_wink', 'P12_face_happy_open', 'P13_face_starry_awe', 'P14_face_happy_squint', 'P10L_earring_left', 'P10R_earring_right'];
+const EXPR = { neutral: null, blink: 'P09_face_blink', wink: 'P08_face_wink', happy: 'P12_face_happy_open',
+  starry: 'P13_face_starry_awe', squint: 'P14_face_happy_squint' };
+const EXPR_LIST = [['Neutral', 'neutral'], ['Blink', 'blink'], ['Wink', 'wink'], ['Happy', 'happy'], ['Starry', 'starry'], ['Squint', 'squint']];
+const EXPR_DUR = { blink: 0.14, wink: 0.9, happy: 1.3, starry: 1.4, squint: 1.2 };
+// acting: head tilt (deg, - = toward wand on viewer-left), vertical bounce, nod
+const EXPR_ACT = { blink: [0, 0, 0], wink: [9, 0, 2], happy: [-4, -4, 3], starry: [-10, -3, 0], squint: [3, -12, 4] };
+const SRCS = {};
+HERO_KEYS.forEach(k => SRCS[k] = HL + k + '.png');
+// V3 continuous facial rig features (pixel-locked crops; boxes in rig_pivots.json -> face)
+const FACE_KEYS = ['F_static', 'F_brow_L', 'F_brow_R', 'F_sclera_L', 'F_sclera_R', 'F_pupil_L', 'F_pupil_R', 'F_lash_L', 'F_lash_R',
+  'F_lash_closed_L', 'F_lash_closed_R', 'F_lash_squint_L', 'F_lash_squint_R', 'F_mouth_closed', 'F_mouth_open', 'F_mouth_o'];
+FACE_KEYS.forEach(k => SRCS[k] = HL + 'face/' + k + '.png');
+Object.assign(SRCS, { S0: SL + 'S0_outer_sky.jpg', S1: SL + 'S1_room_open_window.png', S2: SL + 'S2_mid_desks_props.png', S3: SL + 'S3_fg_curtains_stars.png',
+  original: '../hero/original.png', clay: HP + 'clay.jpg', depth: HP + 'depth.jpg', seg: HP + 'part_seg.jpg' });
+const IMG = {};
+let PIV = null;
+const loadImg = (k, src) => new Promise((res, rej) => { const i = new Image(); i.onload = () => { IMG[k] = i; res(); };
+  i.onerror = () => rej(new Error('failed ' + src)); i.src = src; });
+
+const PLANES = [
+  { key: 'S0', Z: 3800, blur: 2.6, over: 1.3 },     // V3 deep sky seen through the open window panes
+  { key: 'S1', Z: 2400, blur: 1.8, over: 1.16 },
+  { key: 'S2', Z: 1450, blur: 0.5, over: 1.12 },
+  { key: 'S3', Z: 560, blur: 1.8, over: 1.14 },
+];
+const PL = k => PLANES.find(p => p.key === k);
+const BLUR = {}, CARD = {}, SHADOW = {}, THUMB = {}, OFF = {};
+let GRAIN = null;
+const EYE = {};
+const mkCanvas = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
+
+function prepare() {
+  for (const p of PLANES) {
+    const c = mkCanvas(W, H), g = c.getContext('2d');
+    g.filter = `blur(${p.blur / p.over}px)`; g.drawImage(IMG[p.key], 0, 0, W, H); BLUR[p.key] = c;
+  }
+  for (const k of HERO_KEYS) {                  // tight crops (3D plates) + soft silhouettes (cast shadows)
+    const b = PIV.bboxes[k] || PIV.bboxes.P07_head_neck_hair, pad = 16;
+    const x0 = Math.max(0, b[0] - pad), y0 = Math.max(0, b[1] - pad);
+    const x1 = Math.min(831, b[2] + pad), y1 = Math.min(1247, b[3] + pad);
+    const c = mkCanvas(x1 - x0 + 1, y1 - y0 + 1);
+    c.getContext('2d').drawImage(IMG[k], -x0, -y0);
+    CARD[k] = { c, x0, y0 };
+    const s = mkCanvas(c.width, c.height), sg = s.getContext('2d');
+    sg.filter = 'blur(5px)'; sg.drawImage(c, 0, 0); sg.filter = 'none';
+    sg.globalCompositeOperation = 'source-in'; sg.fillStyle = 'rgb(110,35,60)'; sg.fillRect(0, 0, s.width, s.height);
+    SHADOW[k] = s;
+  }
+  const hb = PIV.bboxes.P07_head_neck_hair, fw = hb[2] - hb[0], fh = (hb[3] - hb[1]) * 0.78;
+  const side = Math.max(fw, fh) + 20, fcx = (hb[0] + hb[2]) / 2, fcy = hb[1] + fh / 2;
+  for (const [, e] of EXPR_LIST) {             // expression strip thumbnails
+    const c = mkCanvas(132, 132), g = c.getContext('2d');
+    g.fillStyle = '#fff6f1'; g.fillRect(0, 0, 132, 132);
+    const sc = 132 / side; g.setTransform(sc, 0, 0, sc, -(fcx - side / 2) * sc, -(fcy - side / 2) * sc);
+    g.drawImage(IMG.P07_head_neck_hair, 0, 0); if (EXPR[e]) g.drawImage(IMG[EXPR[e]], 0, 0);
+    THUMB[e] = c;
+  }
+  for (const k of ['S0', 'S1', 'S2', 'HERO', 'S3']) OFF[k] = mkCanvas(W, H);
+  const fm = PIV.face;
+  for (const s of 'LR') { const e = fm['eye_' + s]; EYE[s] = mkCanvas(e[2] + 12, e[3] + 12); }
+  const gc = mkCanvas(256, 256), g = gc.getContext('2d'), id = g.createImageData(256, 256);
+  for (let i = 0; i < 256 * 256; i++) {
+    const v = hash(i * 0.731 + 0.5);
+    id.data[i * 4] = 120 + v * 135; id.data[i * 4 + 1] = 70 + v * 120; id.data[i * 4 + 2] = 90 + v * 120;
+    id.data[i * 4 + 3] = v > 0.82 ? 38 : (v < 0.1 ? 26 : 0);
+  }
+  g.putImageData(id, 0, 0);
+  GRAIN = mainCtx.createPattern(gc, 'repeat');
+}
+
+window.__ready = (async () => {
+  PIV = await (await fetch('rig_pivots.json')).json();
+  await Promise.all(Object.entries(SRCS).map(([k, s]) => loadImg(k, s)));
+  prepare();
+  return true;
+})();
+
+// ---------- hero placement ----------
+const HERO_S = 0.64;
+const FOCUS = { x: 960, y: 610 };
+function heroOrigin() { const g = PIV.boots_ground; return { x: 960 - g[0] * HERO_S, y: 958 - g[1] * HERO_S }; }
+
+// ---------- acting: expressions + magic casts (pure functions of time + event lists) ----------
+function exprEnv(type, d) {
+  const dur = EXPR_DUR[type];
+  if (d < 0 || d > dur) return 0;
+  if (type === 'blink') return Math.sin(Math.PI * d / dur) > .25 ? 1 : 0.5;
+  return ease(d / 0.08) * (1 - ease((d - (dur - 0.1)) / 0.1));
+}
+function faceState(t, events) {                 // latest active expression wins
+  let best = null;
+  for (const e of events) { const w = exprEnv(e.type, t - e.t); if (w > 0 && (!best || e.t >= best.t)) best = { key: EXPR[e.type], w, t: e.t, type: e.type }; }
+  return best;
+}
+function faceParams(t, events, c) {             // continuous Live2D face parameters (zero frame-pop)
+  const f = { openL: 1, openR: 1, squint: 0, mouthOpen: 0.05, mouthO: 0, star: 0, browL: 0, browR: 0, blush: 0,
+    eyeX: clamp(-c.track * 0.7 + 0.25 * Math.sin(t * 0.7) + 0.15 * Math.sin(t * 1.9), -1, 1), eyeY: 0.12 * Math.sin(t * 0.5) };
+  for (const e of events) {
+    const d = t - e.t;
+    if (e.type === 'blink') {
+      if (d >= 0 && d < 0.16) { const k = 1 - Math.sin(Math.PI * d / 0.16); f.openL = Math.min(f.openL, k); f.openR = Math.min(f.openR, k); }
+      else if (d >= 0.16 && d < 0.34) { const k = 1 + 0.03 * Math.sin(Math.PI * (d - 0.16) / 0.18); if (f.openL >= 1) f.openL = k; if (f.openR >= 1) f.openR = k; }
+      continue;
+    }
+    const dur = EXPR_DUR[e.type]; if (d < 0 || d > dur) continue;
+    const w = ease(d / 0.12) * (1 - ease((d - (dur - 0.15)) / 0.15));
+    if (e.type !== 'starry') f.blush = Math.max(f.blush, 0.85 * w);
+    if (e.type === 'wink') { f.openR = Math.min(f.openR, 1 - w); f.browR -= 0.5 * w; f.browL += 0.4 * w; f.mouthOpen = Math.max(f.mouthOpen, 0.2 * w); }
+    if (e.type === 'happy') { f.mouthOpen = Math.max(f.mouthOpen, 0.95 * w); f.browL += 0.6 * w; f.browR += 0.6 * w; f.eyeX = lerp(f.eyeX, -0.6, w); }
+    if (e.type === 'starry') { f.mouthO = Math.max(f.mouthO, 0.9 * w); f.star = Math.max(f.star, w); f.browL += w; f.browR += w; f.eyeX = lerp(f.eyeX, -1, w); f.eyeY = lerp(f.eyeY, -0.45, w); }
+    if (e.type === 'squint') { f.squint = Math.max(f.squint, w); f.mouthOpen = Math.max(f.mouthOpen, w); f.browL += 0.8 * w; f.browR += 0.8 * w; }
+  }
+  const cs = Math.min(1, c.cast || 0);
+  f.star = Math.max(f.star, 0.85 * cs); f.eyeX = lerp(f.eyeX, -0.9, cs * 0.8); f.eyeY = lerp(f.eyeY, -0.5, cs * 0.8);
+  f.mouthOpen = Math.max(f.mouthOpen, 0.35 * cs);
+  return f;
+}
+function hopState(t, hops) {                     // anticipation dip -> floating magic hop -> soft cushioned landing
+  let py = 0, air = 0, land = 0, wave = 0;
+  for (const h of hops) {
+    const d = t - h; if (d < 0 || d > 1.9) continue;
+    if (d < 0.28) py += 9 * easeIO(d / 0.28);
+    else if (d < 0.98) { const u = (d - 0.28) / 0.7; py += -26 * Math.sin(Math.PI * u) + 9 * (1 - u) * (1 - u); air = Math.max(air, clamp(Math.sin(Math.PI * u) * 1.5)); }
+    else if (d < 1.4) { const u = (d - 0.98) / 0.42; py += 7 * Math.sin(Math.PI * u) * (1 - 0.3 * u); land = Math.max(land, Math.sin(Math.PI * u)); }
+    wave = Math.max(wave, ease((d - 0.15) / 0.25) * (1 - ease((d - 1.45) / 0.45)));
+  }
+  return { py, air, land, wave };
+}
+function actState(t, events) {                  // smooth head acting summed over expression events
+  let tilt = 0, dy = 0, joy = 0;
+  for (const e of events) {
+    const d = t - e.t, dur = EXPR_DUR[e.type] + 0.25;
+    if (d < 0 || d > dur + 0.4 || e.type === 'blink') continue;
+    const env = ease(d / 0.22) * (1 - ease((d - dur) / 0.4));
+    const [a, b, nod] = EXPR_ACT[e.type];
+    tilt += a * env + nod * Math.sin(d * 11) * env * Math.exp(-d * 1.5);
+    dy += b * env * (e.type === 'squint' ? (0.6 + 0.4 * Math.abs(Math.sin(d * 9))) : 1);
+    if (e.type !== 'starry') joy = Math.max(joy, env);
+  }
+  return { tilt, dy, joy };
+}
+function castState(t, casts) {                  // spring-overshoot wand lift + wave arc
+  let lift = 0, waveArc = 0;
+  for (const c of casts) {
+    const d = t - c; if (d < 0 || d > 2.4) continue;
+    const up = (1 - Math.exp(-6 * d) * Math.cos(9 * d)) * (1 - ease((d - 1.5) / 0.9));
+    lift += up; waveArc += Math.sin(d * 2 * Math.PI * 1.25) * Math.exp(-d * 0.9) * (1 - ease((d - 1.6) / 0.8));
+  }
+  return { cast: Math.min(1.25, lift), waveArc };
+}
+
+// ---------- springs ----------
+const DT = 1 / 240;
+const newSim = () => ({ t: 0, hat: { a: 0, v: 0 }, earL: { a: 0, v: 0 }, earR: { a: 0, v: 0 }, bow: { a: 0, v: 0 }, prevHead: 0, prevHeadV: 0, prevDy: 0,
+  hemY: { a: 0, v: 0 }, hemL: { a: 0, v: 0 }, hemC: { a: 0, v: 0 }, hemR: { a: 0, v: 0 } });
+function spring(s, target, k, c, dt) { s.v += (-k * (s.a - target) - c * s.v) * dt; s.a += s.v * dt; }
+
+function pose(t, c) {
+  const amp = c.rigAmp, breath = Math.sin(t * 2 * Math.PI / 3.2), wave = c.wave;
+  const hop = c.ov || c.hop || { py: 0, air: 0, land: 0, wave: 0 };
+  const air = hop.air * amp, W = Math.max(hop.wave || 0, c.joy || 0) * amp;
+  const shift = Math.sin(t * 0.75);              // organic idle weight shift L <-> R with heel pop on the unloaded leg
+  const px = c.ov ? c.ov.px * amp : amp * 5 * shift * (1 - air);
+  const py = amp * ((c.ov ? c.ov.py : hop.py) + (c.ov ? 0 : 1.6 * (1 - Math.cos(t * 1.5)) * 0.5));
+  return {
+    breath: breath * amp, px, py, air, land: (hop.land || 0) * amp,
+    heelL: c.ov ? c.ov.heelL * amp : amp * clamp(shift * 1.4 - 0.3) * (1 - air),
+    heelR: c.ov ? c.ov.heelR * amp : amp * clamp(-shift * 1.4 - 0.3) * (1 - air),
+    sway: amp * (1.0 * Math.sin(t * 0.9 + 0.4) - 0.8 * c.cast - px * 0.08),
+    armA: amp * ((1.1 + 1.4 * wave) * Math.sin(t * 2 * Math.PI * 0.5) + 6.6 * c.cast + 1.6 * air),
+    elbowR: amp * (1.6 * Math.sin(t * 1.1) + 2.8 * c.cast + 1.6 * air),
+    staffA: amp * (1.9 * wave * Math.sin(t * 2 * Math.PI * 0.55 + 0.9) + 5.5 * c.waveArc),
+    lift: amp * (-9 * c.cast),
+    headA: amp * (2.6 * Math.sin(t * 0.9) + 1.4 * Math.sin(t * 2.1 + 1) - c.track * 8 + c.tilt),
+    headDy: amp * c.dy,
+    sleeveA: amp * (5 * Math.sin(t * 1.6 + 0.3) + 1.5 * breath - 6 * c.cast) - 22 * W,          // free arm: dainty outward lift close to the cloak
+    elbowL: amp * 2 * Math.sin(t * 1.3) - 20 * W,                                                // clear elbow bend
+    wristA: amp * (7 * Math.sin(t * 1.6 - 0.7) + 3 * Math.sin(t * 3.3 + 0.4) + 8 * c.cast) + W * 10 * Math.sin(t * 9),   // cheerful wrist wave
+  };
+}
+function stepSim(sim, tTarget, ctlAt) {
+  while (sim.t + DT <= tTarget + 1e-9) {
+    const t = sim.t + DT, c = ctlAt(t), ps = pose(t, c);
+    const head = ps.headA + ps.sway, hv = (head - sim.prevHead) / DT;
+    const dyv = (ps.headDy - sim.prevDy) / DT;
+    sim.prevHead = head; sim.prevHeadV = hv; sim.prevDy = ps.headDy;
+    spring(sim.hat, -hv * 0.05, 170, 20, DT); sim.hat.v += dyv * 0.06 * DT * 60;
+    const castB = 7 * Math.sin(t * 7.5) * Math.min(1, c.cast) + 9 * ps.land * Math.sin(t * 14);
+    spring(sim.earL, -head - hv * 0.55 + 4 * Math.sin(t * 2.3) + castB, 26, 1.1, DT);
+    spring(sim.earR, -head - hv * 0.55 + 4 * Math.sin(t * 2.3 + 1.1) - castB, 29, 1.2, DT);
+    spring(sim.bow, ps.breath * 4 + hv * 0.05 + c.cast * 3, 60, 4, DT);
+    spring(sim.hemY, ps.py, 55, 6.5, DT);          // cloth inertia: hem nodes lag the pelvis
+    spring(sim.hemL, ps.px, 38, 4.5, DT); spring(sim.hemC, ps.px, 46, 5.5, DT); spring(sim.hemR, ps.px, 34, 4.2, DT);
+    sim.t = t;
+  }
+}
+
+// ---------- drawing helpers ----------
+function star(g, x, y, r, rot, pts = 8, inner = 0.42) {
+  g.beginPath();
+  for (let i = 0; i < pts * 2; i++) { const a = rot + i * Math.PI / pts, rr = i % 2 ? r * inner : r; g.lineTo(x + Math.cos(a) * rr, y + Math.sin(a) * rr); }
+  g.closePath(); g.fill();
+}
+function glow(x, y, r, a, col = '200,245,58') {
+  const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+  g.addColorStop(0, `rgba(${col},${a})`); g.addColorStop(0.35, `rgba(${col},${a * 0.45})`); g.addColorStop(1, `rgba(${col},0)`);
+  ctx.fillStyle = g; ctx.fillRect(x - r, y - r, r * 2, r * 2);
+}
+function rotAbout(p, c, a) { const s = Math.sin(a * DEG), co = Math.cos(a * DEG); return [c[0] + (p[0] - c[0]) * co - (p[1] - c[1]) * s, c[1] + (p[0] - c[0]) * s + (p[1] - c[1]) * co]; }
+function heroPoint(pt, ps, o) {
+  const q = mAp(armChain(ps).Tst, pt);
+  return [o.x + q[0] * HERO_S, o.y + q[1] * HERO_S];
+}
+const starStage = (t, ctlAt, o) => heroPoint(PIV.star_center, pose(t, ctlAt(t)), o);
+
+function drawParticles(t, ctlAt, o, bursts) {
+  const LIFE = 2.0, RATE = 30;
+  ctx.save(); ctx.globalCompositeOperation = 'source-over';
+  for (let n = Math.max(0, Math.floor((t - LIFE) * RATE)); n <= Math.floor(t * RATE); n++) {
+    const t0 = n / RATE, age = t - t0; if (age < 0 || age > LIFE) continue;
+    const c = ctlAt(t0); if (c.rigAmp < 0.05) continue;
+    const energy = Math.min(1, c.wave * 0.5 + c.cast);
+    if (hash(n * 3.1) > 0.2 + 0.8 * energy) continue;
+    const p = starStage(t0, ctlAt, o);
+    const vx = (hash(n * 1.7) - 0.5) * 220 * (0.5 + c.cast), vy = -40 - hash(n * 2.3) * 110 * (0.6 + c.cast);
+    const sw = 26 + 30 * hash(n * 4.1), ph = n * 1.3;
+    const pos = a => [p[0] + vx * a + Math.sin(a * 4 + ph) * sw * a, p[1] + vy * a + 30 * a * a + Math.cos(a * 4 + ph) * sw * 0.5 * a];
+    const life = age / LIFE, alpha = (1 - life) * Math.min(1, age * 6);
+    const r = (4 + hash(n * 5.9) * 8) * (1 - life * 0.5), col = hash(n * 7.7) > 0.3 ? '#c8f53a' : '#fff6a8';
+    for (let k = 4; k >= 1; k--) {                // swirling sparkle trail
+      const a = age - k * 0.04; if (a < 0) continue;
+      const q = pos(a); ctx.globalAlpha = alpha * 0.16 * (5 - k); ctx.fillStyle = '#d8ff6a';
+      ctx.beginPath(); ctx.arc(q[0], q[1], r * 0.32 * (1 - k * 0.15), 0, Math.PI * 2); ctx.fill();
+    }
+    const q = pos(age); ctx.globalAlpha = alpha; ctx.fillStyle = col; star(ctx, q[0], q[1], r, age * 3 + n);
+  }
+  for (const b of bursts) {
+    const age = t - b.t; if (age < 0 || age > 1.7) continue;
+    for (let i = 0; i < 40; i++) {
+      const ang = i / 40 * Math.PI * 2 + hash(i + b.t) * .3, sp = 200 + hash(i * 2.7 + b.t) * 300;
+      const x = b.x + Math.cos(ang) * sp * age, y = b.y + Math.sin(ang) * sp * age + 90 * age * age;
+      ctx.globalAlpha = clamp(1 - age / 1.7) * 0.95; ctx.fillStyle = i % 3 ? '#c8f53a' : '#ffe8f2';
+      star(ctx, x, y, 5 + 7 * hash(i * 9.1), age * 4 + i);
+    }
+  }
+  ctx.restore();
+}
+
+// ---------- 2.5D studio planes ----------
+function planeTransform(p, cam) {
+  const k = p.Z / (p.Z - cam.z), par = 1 - F / p.Z, s = p.over * k;
+  const cx = FOCUS.x + (W / 2 - FOCUS.x) * k + cam.x * par * k, cy = FOCUS.y + (H / 2 - FOCUS.y) * k + cam.y * par * k;
+  return { x: cx - W * s / 2, y: cy - H * s / 2, s };
+}
+function drawPlane(p, cam, t, alpha = 1) {
+  if (alpha <= 0) return;
+  const r = planeTransform(p, cam);
+  ctx.save(); ctx.globalAlpha = alpha;
+  const drift = p.key === 'S0' ? (-100 + 22 * Math.sin(t * 0.13)) * r.s : 0;   // moon centred in the upper-right panes
+  ctx.drawImage(BLUR[p.key], r.x + drift, r.y, W * r.s, H * r.s);
+  ctx.globalCompositeOperation = 'lighter';
+  if (p.key === 'S0') {
+    ctx.fillStyle = '#fffbe0';
+    for (let i = 0; i < 26; i++) {
+      const u = 560 + hash(i * 3.3) * 800, v = 40 + hash(i * 7.1) * 520, tw = Math.max(0, Math.sin(t * (1.3 + hash(i) * 2.2) + i * 2.1));
+      const q = [r.x + drift + u * r.s, r.y + v * r.s]; ctx.globalAlpha = alpha * tw * 0.85;
+      star(ctx, q[0], q[1], (3 + 5 * tw * hash(i * 1.9)) * r.s, t * 0.3 + i, 4, 0.3);
+    }
+    ctx.globalAlpha = alpha;
+  }
+  const P = (u, v) => [r.x + u * r.s, r.y + v * r.s];
+  if (p.key === 'S2') {                         // living studio: laptop sparkles + robot antenna energy
+    for (const [u, v, rr, ph] of [[186, 477, 80, 0], [300, 470, 60, 1.3], [250, 545, 70, 2.4], [1722, 560, 48, 2.1], [1690, 440, 64, 0.7]]) {
+      const q = P(u, v); glow(q[0], q[1], rr * r.s * (0.9 + 0.25 * Math.sin(t * 3 + ph)), 0.24 + 0.22 * (0.5 + 0.5 * Math.sin(t * 4.4 + ph)));
+    }
+    ctx.fillStyle = '#efffb0';
+    for (let i = 0; i < 7; i++) {
+      const base = i < 4 ? [200 + 40 * Math.cos(i * 1.9), 480 + 30 * Math.sin(i * 2.3)] : [1716 + 22 * Math.cos(i * 2.2), 540 + 18 * Math.sin(i * 1.7)];
+      const tw = Math.max(0, Math.sin(t * (2.2 + i * 0.37) + i * 1.9));
+      const q = P(base[0], base[1]); ctx.globalAlpha = alpha * tw * 0.9; star(ctx, q[0], q[1], (6 + 5 * tw) * r.s, t + i, 4, 0.3);
+    }
+  }
+  if (p.key === 'S3') {
+    for (const [u, v, ph] of [[166, 134, 0], [1751, 169, 1.7], [180, 911, 3.1], [1786, 943, 4.2]]) {
+      const q = P(u, v); glow(q[0], q[1], 150 * r.s, 0.16 + 0.18 * (0.5 + 0.5 * Math.sin(t * 2.6 + ph)));
+    }
+  }
+  ctx.restore();
+}
+
+// ---------- Live2D rig ----------
+function drawLayer(k, alpha = 1) { if (alpha <= 0) return; ctx.globalAlpha = alpha; ctx.drawImage(IMG[k], 0, 0); }
+function rot(c, a) { ctx.translate(c[0], c[1]); ctx.rotate(a * DEG); ctx.translate(-c[0], -c[1]); }
+function contactShadow(o, sway, a) {
+  const g = PIV.boots_ground, gx = o.x + g[0] * HERO_S, gy = o.y + g[1] * HERO_S;
+  ctx.save(); ctx.globalAlpha = a; ctx.translate(gx, gy - 4); ctx.scale(1, 0.16);
+  const sg = ctx.createRadialGradient(0, 0, 0, 0, 0, 250);
+  sg.addColorStop(0, 'rgba(110,48,58,0.42)'); sg.addColorStop(0.55, 'rgba(140,70,80,0.18)'); sg.addColorStop(1, 'rgba(160,90,100,0)');
+  ctx.fillStyle = sg; ctx.beginPath(); ctx.arc(0, 0, 250 - 8 * sway, 0, Math.PI * 2); ctx.fill(); ctx.restore();
+}
+function drawF(name, alpha = 1, dx = 0, dy = 0, sy = 1, rotDeg = 0) {
+  if (alpha <= 0.003) return;
+  const b = PIV.face[name.slice(2)]; if (!b) return;
+  ctx.save(); ctx.globalAlpha = Math.min(1, alpha);
+  if (rotDeg) { const cx = b[0] + b[2] / 2, cy = b[1] + b[3] / 2; ctx.translate(cx, cy); ctx.rotate(rotDeg * DEG); ctx.translate(-cx, -cy); }
+  ctx.drawImage(IMG[name], b[0] + dx, b[1] + dy, b[2], b[3] * sy); ctx.restore();
+}
+function drawFace(f, t, hy = 0, hp = 0) {                         // face base + rigged brows / eyes (sclera-clipped pupils, lid shutter) / lashes / mouth
+  const fm = PIV.face;
+  drawLayer('P07_face_base_clean'); ctx.globalAlpha = 1;
+  drawF('F_static');
+  if (f.blush > 0.01) for (const s of 'LR') {      // soft blush glow on happy / wink beats
+    const e = fm['eye_' + s], x = e[0] + e[2] / 2 + hy * 3, y = e[1] + e[3] / 2 + 26;
+    const g = ctx.createRadialGradient(x, y, 0, x, y, 24);
+    g.addColorStop(0, `rgba(255,105,130,${0.38 * f.blush})`); g.addColorStop(1, 'rgba(255,105,130,0)');
+    ctx.globalAlpha = 1; ctx.fillStyle = g; ctx.fillRect(x - 24, y - 24, 48, 48);
+  }
+  ctx.save(); ctx.translate(hy * 5.0, hp * 3.2);   // spherical head-turn parallax for all facial features
+  for (const s of 'LR') {
+    const o = clamp(f['open' + s]) * (1 - f.squint), eb = fm['eye_' + s], ox = eb[0] - 6, oy = eb[1] - 6;
+    const c = EYE[s], g = c.getContext('2d');
+    g.setTransform(1, 0, 0, 1, 0, 0); g.globalCompositeOperation = 'source-over'; g.globalAlpha = 1; g.clearRect(0, 0, c.width, c.height);
+    const sb = fm['sclera_' + s], pb = fm['pupil_' + s];
+    g.drawImage(IMG['F_sclera_' + s], sb[0] - ox, sb[1] - oy, sb[2], sb[3]);
+    g.globalCompositeOperation = 'source-atop';
+    const px = f.eyeX * eb[2] * 0.26, py = f.eyeY * eb[3] * 0.18;
+    g.drawImage(IMG['F_pupil_' + s], pb[0] - ox + px, pb[1] - oy + py, pb[2], pb[3]);
+    if (f.star > 0.01) {                          // neon-lime starlight catchlight bloom
+      const cx = pb[0] - ox + px + pb[2] * 0.42, cy = pb[1] - oy + py + pb[3] * 0.38;
+      const gr = g.createRadialGradient(cx, cy, 0, cx, cy, 7);
+      gr.addColorStop(0, `rgba(220,255,90,${0.9 * f.star})`); gr.addColorStop(1, 'rgba(220,255,90,0)');
+      g.fillStyle = gr; g.fillRect(cx - 8, cy - 8, 16, 16);
+      g.globalAlpha = f.star; g.fillStyle = '#e8ff7a'; star(g, cx, cy, 4.2 + 1.2 * Math.sin(t * 6), t * 2, 4, 0.3); g.globalAlpha = 1;
+    }
+    // compress sclera + gaze pupil vertically toward the lower-lid line (no flat clip), with reopen overshoot
+    const oc = Math.min(o, 1.03), anchor = eb[1] + eb[3] * 0.62;
+    if (oc > 0.04) { ctx.globalAlpha = 1; ctx.drawImage(c, ox, anchor - (anchor - oy) * oc, c.width, c.height * oc); }
+    // upper lash bends down from the open arch into the closed / joyful arc
+    drawF('F_lash_' + s, clamp((o - 0.2) / 0.3), 0, (1 - Math.min(o, 1)) * eb[3] * 0.55, 0.6 + 0.4 * Math.min(o, 1));
+    drawF('F_lash_closed_' + s, (1 - clamp((o - 0.05) / 0.35)) * (1 - f.squint));
+    drawF('F_lash_squint_' + s, f.squint);
+    const br = f['brow' + s];                      // brow follow-through: dips on blink, arches on joy
+    drawF('F_brow_' + s, 1, 0, -br * 5 + (1 - Math.min(o, 1)) * 2.5, 1, (s === 'L' ? -1 : 1) * br * 2.5);
+  }
+  const mo = clamp(f.mouthOpen), mO = clamp(f.mouthO);
+  drawF('F_mouth_closed', 1 - Math.max(mo, mO));
+  drawF('F_mouth_open', mo, 0, 0, 0.55 + 0.45 * mo);   // gentle jaw stretch
+  drawF('F_mouth_o', mO * (1 - mo * 0.5), 0, 0, 0.6 + 0.4 * mO);
+  ctx.restore();
+  ctx.globalAlpha = 1;
+}
+// 2D affine matrices [a,b,c,d,e,f]; mMul(A,B) applies B first
+const mMul = (A, B) => [A[0] * B[0] + A[2] * B[1], A[1] * B[0] + A[3] * B[1], A[0] * B[2] + A[2] * B[3], A[1] * B[2] + A[3] * B[3],
+  A[0] * B[4] + A[2] * B[5] + A[4], A[1] * B[4] + A[3] * B[5] + A[5]];
+const mT = (x, y) => [1, 0, 0, 1, x, y];
+const mR = (cx, cy, deg) => { const co = Math.cos(deg * DEG), si = Math.sin(deg * DEG); return [co, si, -si, co, cx - co * cx + si * cy, cy - si * cx - co * cy]; };
+const mAp = (M, q) => [M[0] * q[0] + M[2] * q[1] + M[4], M[1] * q[0] + M[3] * q[1] + M[5]];
+const dist = (a, b) => Math.hypot(b[0] - a[0], b[1] - a[1]);
+const sstep = (a, b, x) => ease((x - a) / (b - a));
+function boneMat(P0, Q0, P1, Q1) {                // rigid bone transform taking rest segment P0Q0 onto posed P1Q1
+  const d = (Math.atan2(Q1[1] - P1[1], Q1[0] - P1[0]) - Math.atan2(Q0[1] - P0[1], Q0[0] - P0[0])) / DEG;
+  return mMul(mT(P1[0], P1[1]), mMul(mR(0, 0, d), mT(-P0[0], -P0[1])));
+}
+function solveIK(H, A, l1, l2, sign) {            // analytic 2-bone IK (law of cosines), knee bends outward
+  let dx = A[0] - H[0], dy = A[1] - H[1], d = Math.hypot(dx, dy);
+  const maxd = l1 + l2 - 0.01;
+  if (d > maxd) { A = [H[0] + dx / d * maxd, H[1] + dy / d * maxd]; d = maxd; }
+  const a = Math.acos(clamp((l1 * l1 + d * d - l2 * l2) / (2 * l1 * d), -1, 1)), base = Math.atan2(dy, dx), ang = base + sign * a;
+  return { K: [H[0] + Math.cos(ang) * l1, H[1] + Math.sin(ang) * l1], A };
+}
+function armChain(ps) {
+  const P = PIV, up = -5 * ps.breath;
+  const root = mMul(mT(ps.px, ps.py), mR(P.pelvis[0], P.pelvis[1], ps.sway));
+  const T1 = mMul(root, mMul(mT(0, up + ps.lift), mR(P.shoulder_R[0], P.shoulder_R[1], ps.armA)));
+  const T2 = mMul(T1, mR(P.elbow_R[0], P.elbow_R[1], ps.elbowR));
+  const Tst = mMul(T2, mR(P.staff_grip[0], P.staff_grip[1], ps.staffA));
+  return { root, up, T1, T2, Tst };
+}
+function rigMatrices(ps) {
+  const P = PIV, A = armChain(ps), root = A.root, up = A.up;
+  const head = mMul(root, mMul(mT(0, up * 1.1 + ps.headDy), mR(P.neck[0], P.neck[1], ps.headA)));
+  const U1 = mMul(root, mMul(mT(0, up), mR(P.shoulder_L[0], P.shoulder_L[1], ps.sleeveA)));
+  const U2 = mMul(U1, mR(P.elbow_L[0], P.elbow_L[1], ps.elbowL));
+  const U3 = mMul(U2, mR(P.wrist_L[0], P.wrist_L[1], ps.wristA));
+  const legs = {};
+  for (const s of 'LR') {
+    const H0 = P['hip_' + s], K0 = P['knee_' + s], A0 = P['ankle_' + s], T0 = P['toe_' + s];
+    const l1 = dist(H0, K0), l2 = dist(K0, A0), H = mAp(root, H0);
+    const heel = s === 'L' ? ps.heelL : ps.heelR;
+    const tuck = s === 'L' ? [10 * ps.air, -30 * ps.air] : [-4 * ps.air, -12 * ps.air];
+    const ik = solveIK(H, [A0[0] + ps.px * ps.air + tuck[0], A0[1] - 8 * heel + tuck[1]], l1, l2, s === 'L' ? 1 : -1);
+    let ang = 0;
+    if (heel > 0.001) {                            // heel pop: toe stays planted
+      const v0 = [T0[0] - A0[0], T0[1] - A0[1]], v = [T0[0] - ik.A[0], T0[1] - ik.A[1]];
+      ang = (Math.atan2(v[1], v[0]) - Math.atan2(v0[1], v0[0])) / DEG;
+    }
+    ang = lerp(ang, s === 'L' ? -28 : 14, ps.air); // point the toes in mid-air
+    const B = mMul(mT(ik.A[0], ik.A[1]), mMul(mR(0, 0, ang), mT(-A0[0], -A0[1])));
+    legs[s] = { H0, K0, A0, T0, H, K: ik.K, A: ik.A, B, M1: boneMat(H0, K0, H, ik.K), M2: boneMat(K0, A0, ik.K, ik.A) };
+  }
+  return { ...A, head, U1, U2, U3, legs };
+}
+function affineFrom(s0, s1, s2, d0, d1, d2) {
+  const sx1 = s1[0] - s0[0], sy1 = s1[1] - s0[1], sx2 = s2[0] - s0[0], sy2 = s2[1] - s0[1];
+  const det = sx1 * sy2 - sx2 * sy1; if (Math.abs(det) < 1e-6) return null;
+  const dx1 = d1[0] - d0[0], dy1 = d1[1] - d0[1], dx2 = d2[0] - d0[0], dy2 = d2[1] - d0[1];
+  const a = (dx1 * sy2 - dx2 * sy1) / det, c = (dx2 * sx1 - dx1 * sx2) / det, b = (dy1 * sy2 - dy2 * sy1) / det, d = (dy2 * sx1 - dy1 * sx2) / det;
+  return [a, b, c, d, d0[0] - a * s0[0] - c * s0[1], d0[1] - b * s0[0] - d * s0[1]];
+}
+// textured triangle-mesh skinner: affine-mapped subdivided triangles, each clip inflated ~1px -> zero seam cracks
+function drawMesh(key, nx, ny, vfn) {
+  const b = PIV.bboxes[key], x0 = b[0] - 4, y0 = b[1] - 4, x1 = b[2] + 5, y1 = b[3] + 5, img = IMG[key];
+  const S = [], D = [];
+  for (let j = 0; j <= ny; j++) for (let i = 0; i <= nx; i++) {
+    const q = [x0 + (x1 - x0) * i / nx, y0 + (y1 - y0) * j / ny]; S.push(q); D.push(vfn(q[0], q[1]));
+  }
+  const tri = (ia, ib, ic) => {
+    const m = affineFrom(S[ia], S[ib], S[ic], D[ia], D[ib], D[ic]); if (!m) return;
+    const cx = (D[ia][0] + D[ib][0] + D[ic][0]) / 3, cy = (D[ia][1] + D[ib][1] + D[ic][1]) / 3;
+    ctx.save(); ctx.beginPath();
+    for (const k of [ia, ib, ic]) { const dx = D[k][0] - cx, dy = D[k][1] - cy, l = Math.hypot(dx, dy) || 1; ctx.lineTo(D[k][0] + dx / l * 1.1, D[k][1] + dy / l * 1.1); }
+    ctx.closePath(); ctx.clip(); ctx.transform(m[0], m[1], m[2], m[3], m[4], m[5]);
+    const sx = Math.max(0, Math.min(S[ia][0], S[ib][0], S[ic][0]) - 2), sy = Math.max(0, Math.min(S[ia][1], S[ib][1], S[ic][1]) - 2);
+    const sw = Math.min(832, Math.max(S[ia][0], S[ib][0], S[ic][0]) + 2) - sx, sh = Math.min(1248, Math.max(S[ia][1], S[ib][1], S[ic][1]) + 2) - sy;
+    ctx.drawImage(img, sx, sy, sw, sh, sx, sy, sw, sh); ctx.restore();
+  };
+  ctx.globalAlpha = 1;
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+    const a = j * (nx + 1) + i, bb = a + 1, c = a + nx + 1, d = c + 1;
+    tri(a, bb, d); tri(a, d, c);
+  }
+  return { D, nx, ny };
+}
+const chainV = (Ma, Mb, S0, E0) => {             // linear-blend 2-bone skinning weights along the rest chain
+  const dx = E0[0] - S0[0], dy = E0[1] - S0[1], L2 = dx * dx + dy * dy;
+  return (x, y) => { const w = sstep(0.36, 0.64, ((x - S0[0]) * dx + (y - S0[1]) * dy) / L2), a = mAp(Ma, [x, y]), b = mAp(Mb, [x, y]); return [lerp(a[0], b[0], w), lerp(a[1], b[1], w)]; };
+};
+function ellipseShadow(x, y, rx, ry, a) {
+  if (a <= 0.01) return;
+  ctx.save(); ctx.translate(x, y); ctx.scale(1, ry / rx); ctx.globalAlpha = 1;
+  const g = ctx.createRadialGradient(0, 0, 0, 0, 0, rx);
+  g.addColorStop(0, `rgba(110,48,58,${0.42 * a})`); g.addColorStop(0.55, `rgba(140,70,80,${0.18 * a})`); g.addColorStop(1, 'rgba(160,90,100,0)');
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(0, 0, rx, 0, Math.PI * 2); ctx.fill(); ctx.restore();
+}
+function drawHero(t, sim, ps, face, cam, o, c, skel = 0) {
+  const kz = F / (F - cam.z), P = PIV;
+  ctx.save();
+  ctx.translate(FOCUS.x, FOCUS.y); ctx.scale(kz, kz); ctx.translate(-FOCUS.x, -FOCUS.y);
+  ctx.translate(o.x, o.y); ctx.scale(HERO_S, HERO_S);
+  const Rg = rigMatrices(ps), gy = P.boots_ground[1];
+  // dynamic contact shadows: body + one per boot, shrinking/softening as boots leave the rug
+  ellipseShadow(mAp(Rg.root, P.pelvis)[0], gy - 4, 330 * (1 - 0.3 * ps.air), 40, 0.75 * (1 - 0.55 * ps.air));
+  for (const s of 'LR') {
+    const L = Rg.legs[s], toe = mAp(L.B, L.T0), hl = mAp(L.B, [L.A0[0], gy]);
+    const lift = clamp((gy - Math.max(toe[1], hl[1])) / 40);
+    ellipseShadow((toe[0] + hl[0]) / 2, gy - 2, 120 * (1 - 0.35 * lift), 18 * (1 - 0.3 * lift), 0.9 * (1 - 0.7 * lift));
+  }
+  // legs: 2-bone skinned lime tights + rigid boots pivoting at the ankle
+  for (const s of 'LR') {
+    const L = Rg.legs[s];
+    drawMesh('P01' + s + '_thigh_shin', 2, 8, chainV(L.M1, L.M2, L.H0, L.A0));
+    ctx.save(); ctx.transform(...L.B); drawLayer('P01' + s + '_boot_foot'); ctx.restore();
+  }
+  const up = Rg.up, hy = clamp(ps.headA / 10 - c.track * 0.6, -1, 1), hp = clamp(-ps.headDy / 12 - 0.4 * Math.min(1, c.cast), -1, 1);
+  const headTf = () => { ctx.translate(0, up * 1.1 + ps.headDy); rot(P.neck, ps.headA); };
+  const hatTf = () => {
+    rot(P.hat_base, clamp(sim.hat.a, -1.8, 1.8) * c.rigAmp);
+    const hb = P.hat_base; ctx.translate(hb[0], hb[1]); ctx.scale(1, 1 + 0.003 * Math.sin(t * 3.1) * c.rigAmp); ctx.translate(-hb[0], -hb[1]);
+  };
+  ctx.save(); ctx.transform(...Rg.root); headTf();
+  ctx.save(); ctx.translate(-hy * 2.2, 0); hatTf(); drawLayer('P11a_hat_back'); ctx.restore();
+  drawFace(face, t, hy, hp);
+  ctx.globalAlpha = 1;
+  ctx.save(); ctx.translate(-hy * 2.2, 0); rot(P.left_earlobe, clamp(sim.earL.a, -22, 22) * c.rigAmp); drawLayer('P10L_earring_left'); ctx.restore();
+  ctx.save(); ctx.translate(-hy * 2.2, 0); rot(P.right_earlobe, clamp(sim.earR.a, -22, 22) * c.rigAmp); drawLayer('P10R_earring_right'); ctx.restore();
+  ctx.restore();
+  // cloth-mesh cloak skinned from chest to pelvis + 3 lagging hem spring nodes (narrows in air, billows on landing)
+  const cb = P.bboxes.P02_cloak_body, ccx = (cb[0] + cb[2]) / 2, hw = (cb[2] - cb[0]) / 2, top = cb[1], hem = cb[3];
+  const hemDy = sim.hemY.a - ps.py, flare = clamp(sim.hemY.v * 0.0022, -0.05, 0.1) + Math.max(0, ps.py) / 9 * 0.035 - ps.air * 0.05;
+  const cloth = drawMesh('P02_cloak_body', 8, 12, (x, y) => {
+    const v = clamp((y - top) / (hem - top)), w = Math.pow(v, 1.6), u = clamp((x - ccx) / hw, -1, 1);
+    const X = ccx + (x - ccx) * (1 - 0.008 * ps.breath + flare * w), Y = hem + (y - hem) * (1 + 0.016 * ps.breath);
+    const hx = u < 0 ? lerp(sim.hemC.a, sim.hemL.a, -u) : lerp(sim.hemC.a, sim.hemR.a, u);
+    const q = mAp(Rg.root, [X, Y]); return [q[0] + (hx - ps.px) * w, q[1] + hemDy * w];
+  });
+  // free arm: hand on its own wrist (tucked under cuff) + 2-bone skinned sleeve
+  ctx.save(); ctx.transform(...Rg.U3); drawLayer('P03b_left_hand'); ctx.restore();
+  drawMesh('P03a_left_sleeve', 4, 8, chainV(Rg.U1, Rg.U2, P.shoulder_L, P.wrist_L));
+  // wand arm: 2-bone skinned full sleeve -> staff flick at the wrist -> gripping hand in front
+  drawMesh('P04a_right_sleeve_back', 4, 8, chainV(Rg.T1, Rg.T2, P.shoulder_R, P.wrist_R));
+  ctx.save(); ctx.transform(...Rg.Tst); drawLayer('P05_magic_staff');
+  const sc = P.star_center, pulse = 0.5 + 0.5 * Math.sin(t * 2 * Math.PI * 1.1), en = Math.min(1, c.wave * 0.6 + c.cast);
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.globalAlpha = 1; const gr = 150 + 60 * pulse * en + 60 * c.cast;
+  const gg = ctx.createRadialGradient(sc[0], sc[1], 0, sc[0], sc[1], gr), ga = (0.28 + 0.34 * pulse) * (0.35 + 0.65 * en);
+  gg.addColorStop(0, `rgba(214,255,80,${ga})`); gg.addColorStop(0.4, `rgba(190,245,60,${ga * 0.45})`); gg.addColorStop(1, 'rgba(190,245,60,0)');
+  ctx.fillStyle = gg; ctx.fillRect(sc[0] - gr, sc[1] - gr, gr * 2, gr * 2);
+  ctx.globalAlpha = 0.25 + 0.35 * en; ctx.fillStyle = 'rgba(230,255,150,1)';
+  star(ctx, sc[0], sc[1], 70 + 26 * pulse + 40 * c.cast, t * 1.4, 8, 0.25);
+  ctx.globalCompositeOperation = 'source-over'; ctx.restore();
+  ctx.save(); ctx.transform(...Rg.T2); drawLayer('P04b_right_hand_front'); ctx.restore();
+  ctx.save(); ctx.transform(...Rg.root); ctx.translate(0, up + sim.bow.a * 0.8); rot(P.collar_bow, sim.bow.a * 0.9); drawLayer('P06_collar_bow');
+  if (c.cast > 0.02) { ctx.globalCompositeOperation = 'lighter'; ctx.globalAlpha = 1; const b = P.collar_bow; glow(b[0], b[1] - 4, 70, 0.55 * Math.min(1, c.cast)); }
+  ctx.restore();
+  ctx.save(); ctx.transform(...Rg.root); headTf(); hatTf(); drawLayer('P11b_hat_front'); ctx.restore();
+  if (skel > 0.01) drawSkeleton(Rg, cloth, sim, skel);
+  ctx.restore();
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+}
+function drawSkeleton(Rg, cloth, sim, a) {         // editorial anatomical rig + cloth-mesh overlay (brand lime / cream / pink)
+  const P = PIV, ap = mAp;
+  ctx.save(); ctx.globalAlpha = a; ctx.globalCompositeOperation = 'source-over';
+  ctx.strokeStyle = 'rgba(255,120,175,0.75)'; ctx.lineWidth = 1.6; ctx.setLineDash([6, 5]);
+  const { D, nx, ny } = cloth;
+  for (let j = 0; j <= ny; j++) { ctx.beginPath(); for (let i = 0; i <= nx; i++) { const q = D[j * (nx + 1) + i]; i ? ctx.lineTo(q[0], q[1]) : ctx.moveTo(q[0], q[1]); } ctx.stroke(); }
+  for (let i = 0; i <= nx; i++) { ctx.beginPath(); for (let j = 0; j <= ny; j++) { const q = D[j * (nx + 1) + i]; j ? ctx.lineTo(q[0], q[1]) : ctx.moveTo(q[0], q[1]); } ctx.stroke(); }
+  ctx.setLineDash([]);
+  const pel = ap(Rg.root, P.pelvis), sp = ap(Rg.root, P.spine_mid), ch = ap(Rg.root, P.chest), nk = ap(Rg.head, P.neck), hc = ap(Rg.head, P.head_center);
+  const shR = ap(Rg.T1, P.shoulder_R), elR = ap(Rg.T1, P.elbow_R), wrR = ap(Rg.T2, P.wrist_R), tip = ap(Rg.Tst, P.star_center);
+  const shL = ap(Rg.U1, P.shoulder_L), elL = ap(Rg.U1, P.elbow_L), wrL = ap(Rg.U2, P.wrist_L), hdL = ap(Rg.U3, [P.wrist_L[0], P.wrist_L[1] + 46]);
+  const bones = [[pel, sp], [sp, ch], [ch, nk], [nk, hc], [ch, shR], [shR, elR], [elR, wrR], [wrR, tip], [ch, shL], [shL, elL], [elL, wrL], [wrL, hdL]];
+  const joints = [pel, sp, ch, nk, hc, shR, elR, wrR, shL, elL, wrL];
+  for (const s of 'LR') {
+    const L = Rg.legs[s], toe = ap(L.B, L.T0);
+    bones.push([pel, L.H], [L.H, L.K], [L.K, L.A], [L.A, toe]); joints.push(L.H, L.K, L.A, toe);
+  }
+  for (const [lobe, ang] of [[P.left_earlobe, sim.earL.a], [P.right_earlobe, sim.earR.a]]) {   // earring pendulums
+    const l0 = ap(Rg.head, lobe), r = Math.max(-22, Math.min(22, ang)) * DEG;
+    const end = [l0[0] - Math.sin(r) * 30, l0[1] + Math.cos(r) * 30]; bones.push([l0, end]); joints.push(l0);
+  }
+  ctx.lineCap = 'round';
+  for (const [w, col] of [[11, 'rgba(168,255,40,0.22)'], [3.4, '#A8FF28']]) {
+    ctx.lineWidth = w; ctx.strokeStyle = col;
+    for (const [p0, p1] of bones) { ctx.beginPath(); ctx.moveTo(p0[0], p0[1]); ctx.lineTo(p1[0], p1[1]); ctx.stroke(); }
+  }
+  for (const j of joints) { ctx.beginPath(); ctx.arc(j[0], j[1], 6.5, 0, Math.PI * 2); ctx.fillStyle = '#fff6e0'; ctx.fill(); ctx.lineWidth = 2.4; ctx.strokeStyle = '#7bd41a'; ctx.stroke(); }
+  ctx.restore();
+}
+
+// ---------- true 3D camera + perspective plate warp (Canvas2D, subdivided affine cells) ----------
+const D3 = 1500;
+function makeCam(yawDeg, pitchDeg, pivot, g = 1, shiftY = 0) {
+  const cy = Math.cos(yawDeg * DEG), sy = Math.sin(yawDeg * DEG), cp = Math.cos(pitchDeg * DEG), sp = Math.sin(pitchDeg * DEG);
+  return (X, Y, Z) => {
+    const x = X - pivot.x, y = Y - pivot.y;
+    const x1 = x * cy + Z * sy, z1 = -x * sy + Z * cy;
+    const y2 = y * cp - z1 * sp, z2 = y * sp + z1 * cp;
+    const s = D3 / (D3 + z2) * g;
+    return [pivot.x + x1 * s, pivot.y + y2 * s + shiftY, z2];
+  };
+}
+function warp(src, sx, sy, sw, sh, P, nx, ny, alpha) {
+  if (alpha <= 0.003) return;
+  const pts = [];
+  for (let j = 0; j <= ny; j++) for (let i = 0; i <= nx; i++) pts.push(P(i / nx, j / ny));
+  const cw = sw / nx, ch = sh / ny, ov = 1.5;
+  ctx.save(); ctx.globalAlpha = alpha;
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+    const p00 = pts[j * (nx + 1) + i], p10 = pts[j * (nx + 1) + i + 1], p01 = pts[(j + 1) * (nx + 1) + i], p11 = pts[(j + 1) * (nx + 1) + i + 1];
+    const ax = (p10[0] - p00[0] + p11[0] - p01[0]) / 2 / cw, ay = (p10[1] - p00[1] + p11[1] - p01[1]) / 2 / cw;
+    const cx = (p01[0] - p00[0] + p11[0] - p10[0]) / 2 / ch, cy = (p01[1] - p00[1] + p11[1] - p10[1]) / 2 / ch;
+    const mx = (p00[0] + p10[0] + p01[0] + p11[0]) / 4, my = (p00[1] + p10[1] + p01[1] + p11[1]) / 4;
+    ctx.setTransform(ax, ay, cx, cy, mx - ax * cw / 2 - cx * ch / 2, my - ay * cw / 2 - cy * ch / 2);
+    const ex = i < nx - 1 ? ov : 0, ey = j < ny - 1 ? ov : 0;
+    ctx.drawImage(src, sx + i * cw, sy + j * ch, cw + ex, ch + ey, 0, 0, cw + ex, ch + ey);
+  }
+  ctx.restore();
+}
+function quad(cam, x, y, w, h, z) { return [cam(x, y, z), cam(x + w, y, z), cam(x + w, y + h, z), cam(x, y + h, z)]; }
+function quadPath(q) { ctx.beginPath(); q.forEach((p, i) => i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1])); ctx.closePath(); }
+function rail(a, b, alpha) {
+  ctx.save(); ctx.globalAlpha = alpha; ctx.lineCap = 'round';
+  ctx.strokeStyle = 'rgba(200,245,58,0.35)'; ctx.lineWidth = 7; ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+  ctx.strokeStyle = 'rgba(225,255,150,0.95)'; ctx.lineWidth = 2; ctx.stroke(); ctx.restore();
+}
+function label(text, x, y, a, size = 17, dark = true, align = 'center') {
+  if (a <= 0.01) return null;
+  ctx.save(); ctx.globalAlpha = a; ctx.font = `600 ${size}px "Helvetica Neue",Helvetica,Arial,sans-serif`;
+  const w = ctx.measureText(text).width + size * 1.1, h = size * 1.7, x0 = align === 'left' ? x : x - w / 2;
+  ctx.shadowColor = 'rgba(60,10,35,0.25)'; ctx.shadowBlur = 10; ctx.shadowOffsetY = 3;
+  ctx.fillStyle = dark ? 'rgba(48,18,36,0.9)' : 'rgba(255,248,242,0.95)';
+  roundRect(x0, y - h / 2, w, h, h / 2); ctx.fill(); ctx.shadowColor = 'transparent';
+  ctx.fillStyle = dark ? '#f4ffd0' : '#5a1838'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  ctx.fillText(text, x0 + size * 0.55, y + 1); ctx.restore();
+  return { x0, w, h };
+}
+function roundRect(x, y, w, h, r) { ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath(); }
+function leader(a, b, alpha) {
+  ctx.save(); ctx.globalAlpha = alpha; ctx.strokeStyle = 'rgba(70,20,45,0.55)'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+  ctx.fillStyle = 'rgba(200,245,58,1)'; ctx.beginPath(); ctx.arc(a[0], a[1], 4.5, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = 'rgba(70,20,45,0.8)'; ctx.lineWidth = 1.2; ctx.stroke(); ctx.restore();
+}
+function paperBackdrop(a) {
+  if (a <= 0) return;
+  const g = ctx.createRadialGradient(960, 520, 100, 960, 560, 1200);
+  g.addColorStop(0, '#fbeee8'); g.addColorStop(1, '#e3b2bd');
+  ctx.save(); ctx.globalAlpha = a; ctx.fillStyle = g; ctx.fillRect(0, 0, W, H); ctx.restore();
+}
+
+// ---------- Act 3: character paper-cut shadowbox stack ----------
+const CHAR_GROUPS = [
+  { name: 'Legs & Boots (L/R)', keys: ['P01L_thigh_shin', 'P01R_thigh_shin', 'P01L_boot_foot', 'P01R_boot_foot'] }, { name: 'Cloak', keys: ['P02_cloak_body'] },
+  { name: 'L-Sleeve + Wrist', keys: ['P03a_left_sleeve', 'P03b_left_hand'] }, { name: 'R-Sleeve (full)', keys: ['P04a_right_sleeve_back'] },
+  { name: 'Staff', keys: ['P05_magic_staff'] }, { name: 'Hand', keys: ['P04b_right_hand_front'] },
+  { name: 'Bow', keys: ['P06_collar_bow'] }, { name: 'Hat Back Brim', keys: ['P11a_hat_back'] },
+  { name: 'Head · 6 Expressions', keys: ['P07_head_neck_hair'] },
+  { name: 'Earrings', keys: ['P10L_earring_left', 'P10R_earring_right'] }, { name: 'Hat Crown', keys: ['P11b_hat_front'] },
+];
+const RIG_ORDER = ['P01L_thigh_shin', 'P01R_thigh_shin', 'P01L_boot_foot', 'P01R_boot_foot', 'P11a_hat_back', 'P07_head_neck_hair', 'P10L_earring_left', 'P10R_earring_right',
+  'P02_cloak_body', 'P03b_left_hand', 'P03a_left_sleeve', 'P04a_right_sleeve_back', 'P05_magic_staff', 'P04b_right_hand_front', 'P06_collar_bow', 'P11b_hat_front'];
+const GAP = 92;
+function drawCharStack(t, e, yaw, pitch, exprKey, stripIdx, o, extraA = 1) {
+  const cam0 = makeCam(yaw, pitch, { x: 960, y: 600 }, lerp(1, 0.86, e), -60 * e);
+  const cam = (X, Y, Z) => { const p = cam0(X, Y, Z); p[0] -= 230 * e; return p; };   // centre stack left of the callout column
+  const n = CHAR_GROUPS.length, zOf = i => (n - 1 - 2 * i) / 2 * GAP * e;   // Boots farthest (+z) -> Hat nearest
+  const items = [];
+  CHAR_GROUPS.forEach((g, gi) => g.keys.forEach(k => items.push({ k, gi, z: zOf(gi), r: RIG_ORDER.indexOf(k) })));
+  items.sort((a, b) => (e > 0.002 ? (b.z - a.z) : 0) || (a.r - b.r));
+  const rect = k => { const c = CARD[k]; return [o.x + c.x0 * HERO_S, o.y + c.y0 * HERO_S, c.c.width * HERO_S, c.c.height * HERO_S]; };
+  const grid = (w, h) => [Math.max(2, Math.min(10, Math.ceil(w / 45))), Math.max(2, Math.min(12, Math.ceil(h / 45)))];
+  // Z-axis depth rails along the base of the stack
+  const hb = [o.x + 40 * HERO_S, o.y + 70 * HERO_S, o.x + 800 * HERO_S, o.y + PIV.boots_ground[1] * HERO_S + 20];
+  if (e > 0.01) {
+    const z0 = zOf(0), z1 = zOf(n - 1);
+    rail(cam(hb[0], hb[3], z0), cam(hb[0], hb[3], z1), e); rail(cam(hb[2], hb[3], z0), cam(hb[2], hb[3], z1), e);
+    for (let i = 0; i < n; i++) {
+      const a = cam(hb[0], hb[3], zOf(i)), b = cam(hb[2], hb[3], zOf(i));
+      ctx.save(); ctx.globalAlpha = 0.35 * e; ctx.strokeStyle = 'rgba(200,245,58,0.9)'; ctx.lineWidth = 1.2; ctx.setLineDash([4, 6]);
+      ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke(); ctx.restore();
+    }
+  } else contactShadow(o, 0, extraA);
+  const anchors = [];
+  let lastG = -1;
+  for (const it of items) {
+    const [x, y, w, h] = rect(it.k), [nx, ny] = grid(w, h);
+    const grp = CHAR_GROUPS[it.gi];
+    if (e > 0.01 && it.gi !== lastG && grp.keys[0] === it.k) {       // translucent paper plate + cast shadow
+      const ks = grp.keys.map(rect), px0 = Math.min(...ks.map(r => r[0])) - 14, py0 = Math.min(...ks.map(r => r[1])) - 14;
+      const px1 = Math.max(...ks.map(r => r[0] + r[2])) + 14, py1 = Math.max(...ks.map(r => r[1] + r[3])) + 14;
+      ctx.save(); ctx.globalAlpha = e * 0.9;
+      const q = quad(cam, px0, py0, px1 - px0, py1 - py0, it.z);
+      ctx.fillStyle = 'rgba(255,251,247,0.28)'; quadPath(q); ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,0.95)'; ctx.lineWidth = 1.6; ctx.stroke(); ctx.restore();
+      anchors[it.gi] = cam(px1, py0 + 10, it.z);
+      lastG = it.gi;
+    }
+    if (e > 0.01) {                              // soft warm drop shadow cast onto the plate behind
+      const sh = SHADOW[it.k];
+      warp(sh, 0, 0, sh.width, sh.height, (u, v) => cam(x + 12 + u * w, y + 16 + v * h, it.z + GAP * 0.5 * e), nx, ny, 0.32 * e);
+    }
+    const c = CARD[it.k];
+    warp(c.c, 0, 0, c.c.width, c.c.height, (u, v) => cam(x + u * w, y + v * h, it.z), nx, ny, extraA);
+    if (it.k === 'P07_head_neck_hair' && exprKey) {
+      const ce = CARD[exprKey];
+      const [ex, ey, ew, eh2] = rect(exprKey);
+      warp(ce.c, 0, 0, ce.c.width, ce.c.height, (u, v) => cam(ex + u * ew, ey + v * eh2, it.z), nx, ny, extraA);
+    }
+  }
+  // non-overlapping callout column with leaders
+  if (e > 0.02) {
+    // slots assigned in anchor-y order so leader lines never cross each other
+    const order = CHAR_GROUPS.map((_, i) => i).filter(i => anchors[i]).sort((a, b) => anchors[a][1] - anchors[b][1]);
+    order.forEach((i, s) => {
+      const ly = 150 + s * 62, lx = 1560;
+      leader(anchors[i], [lx, ly], e * 0.9);
+      label(`${String(i + 1).padStart(2, '0')}  ${CHAR_GROUPS[i].name}`, lx, ly, e, 17, true, 'left');
+    });
+    // 6-expression strip docked bottom-right
+    const sx0 = 1040, sy0 = 860, tw = 112, gap = 16;
+    ctx.save(); ctx.globalAlpha = e; ctx.fillStyle = 'rgba(255,248,242,0.92)'; ctx.shadowColor = 'rgba(60,10,35,0.25)'; ctx.shadowBlur = 16;
+    roundRect(sx0 - 18, sy0 - 46, 6 * tw + 5 * gap + 36, tw + 112, 22); ctx.fill(); ctx.restore();
+    label('6 Pixel-Locked Expressions', sx0 + (6 * tw + 5 * gap) / 2, sy0 - 20, e, 16, false);
+    EXPR_LIST.forEach(([name, key], i) => {
+      const on = i === stripIdx, x = sx0 + i * (tw + gap), y = sy0 + 4;
+      ctx.save(); ctx.globalAlpha = e * (on ? 1 : 0.55);
+      ctx.save(); roundRect(x, y, tw, tw, 16); ctx.clip(); ctx.drawImage(THUMB[key], x, y, tw, tw); ctx.restore();
+      ctx.lineWidth = on ? 5 : 1.5; ctx.strokeStyle = on ? '#c8f53a' : 'rgba(90,24,56,0.35)'; roundRect(x, y, tw, tw, 16); ctx.stroke();
+      ctx.restore();
+      label(name, x + tw / 2, y + tw + 22, e * (on ? 1 : 0.7), 14, on);
+    });
+  }
+}
+
+// ---------- Act 4: 2.5D studio shadowbox breakdown (hero stays LIVE inside the stack) ----------
+const SCENE_LAYERS = [
+  { key: 'S0', z: 1700, tag: 'Z=3800 · Night Sky', name: 'S0 · Night Sky, Moon & Stars (Z = 3800)' },
+  { key: 'S1', z: 900, tag: 'Z=2400', name: 'S1 · Open-Window Room (Z = 2400 · Optical Blur)' },
+  { key: 'S2', z: 450, tag: 'Z=1450', name: 'S2 · Midground Desks, Laptop & Robot (Z = 1450)' },
+  { key: 'HERO', z: 0, tag: 'Z=950 LIVE', name: 'Hero · Live2D Witch Focal Plane (Z = 950 · 100% Sharp · LIVE)' },
+  { key: 'S3', z: -330, tag: 'Z=560', name: 'S3 · Foreground Curtains & Bokeh Stars (Z = 560 · Lens Bokeh)' },
+];
+function renderSceneLayers(t, flatCam, heroFn) {     // flat 2.5D layers into offscreens
+  const save = ctx;
+  for (const k of ['S0', 'S1', 'S2', 'S3']) {
+    ctx = OFF[k].getContext('2d'); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, W, H); drawPlane(PL(k), flatCam, t);
+  }
+  ctx = OFF.HERO.getContext('2d'); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, W, H); heroFn();
+  ctx = save;
+}
+function drawSceneStack(t, e, yaw, pitch, studioA = 1) {
+  const cam = makeCam(yaw, pitch, { x: 960, y: 560 }, lerp(1, 0.5, e), -70 * e);
+  const flat = e < 0.001 && Math.abs(yaw) < 0.01 && Math.abs(pitch) < 0.01;
+  const corners = {};
+  for (const L of SCENE_LAYERS) {
+    const z = L.z * e, a = L.key === 'HERO' ? 1 : studioA;
+    if (flat) { ctx.globalAlpha = a; ctx.drawImage(OFF[L.key], 0, 0); ctx.globalAlpha = 1; continue; }
+    // S0 sky plate grows + lifts up/right so the whole moonlit sky clearly peels out behind the room wall
+    const grow = L.key === 'S0' ? 1 + 0.4 * e : 1;
+    const rx = (W - W * grow) / 2 + (L.key === 'S0' ? 200 * e : 0), ry = (H - H * grow) / 2 - (L.key === 'S0' ? 260 * e : 0);
+    const rw = W * grow, rh = H * grow;
+    warp(OFF[L.key], 0, 0, W, H, (u, v) => cam(rx + u * rw, ry + v * rh, z), 12, 7, a);
+    const q = quad(cam, rx, ry, rw, rh, z); corners[L.key] = q;
+    if (L.key === 'S0') corners.moon = cam(rx + 0.56 * rw, ry + 0.2 * rh, z);   // moon sits here on the sky plate (after the -100px offset)
+    ctx.save(); ctx.globalAlpha = e;
+    if (L.key === 'HERO') { ctx.fillStyle = 'rgba(255,255,255,0.07)'; quadPath(q); ctx.fill(); ctx.strokeStyle = 'rgba(200,245,58,0.95)'; ctx.lineWidth = 3; }
+    else { ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.lineWidth = 2; }
+    quadPath(q); ctx.stroke(); ctx.restore();
+  }
+  if (flat || e < 0.02) return;
+  for (let c = 0; c < 4; c++) rail(corners.S0[c], corners.S3[c], 0.85 * e);       // Z-depth connecting rails
+  for (const L of SCENE_LAYERS) {                                                  // depth tags on each plate
+    const q = corners[L.key];
+    if (L.key === 'S0') label(L.tag, corners.moon[0] - 300, corners.moon[1] - 46, e, 18, true, 'left');   // on the visible sky corner
+    else label(L.tag, q[0][0] + 16, q[0][1] + 22, e, 17, L.key !== 'HERO', 'left');
+  }
+  // 2x2 callout grid; anchors (bottom edge of each plate) split into left/right columns by x, upper row = higher anchor
+  const items = SCENE_LAYERS.map(L => { const q = corners[L.key];
+    if (L.key === 'S0') return { L, a: [corners.moon[0] - 40, corners.moon[1] + 30] };   // point at the visible moon/sky
+    return { L, a: [q[3][0] * 0.75 + q[2][0] * 0.25, q[3][1] * 0.75 + q[2][1] * 0.25] }; });
+  items.sort((p, q) => p.a[0] - q.a[0]);
+  const cols = [items.slice(0, 3), items.slice(3)];
+  cols.forEach((col, ci) => {
+    col.sort((p, q) => p.a[1] - q.a[1]);
+    col.forEach((it, ri) => {
+      const lx = ci ? 990 : 90, ly = 944 + ri * 50;
+      leader(it.a, [lx + (ci ? 40 : 300), ly - 14], e * 0.8);
+      label(it.L.name, lx, ly, e, 17, it.L.key === 'HERO', 'left');
+    });
+  });
+}
+
+// ---------- Act 2: perception sweep ----------
+function drawPerception(t0, a, o, kz) {
+  if (a <= 0) return;
+  const seq = ['original', 'clay', 'depth', 'seg'], names = ['Original', '3D White Clay', 'Depth Map', 'Semantic Part Map'];
+  const SW = 0.5, START = 0.7, STEP = 0.95;          // Semantic Part Map complete at local 3.1s (reel t≈7.35s)
+  let idx = 0, prog = 0;
+  for (let i = 0; i < 3; i++) { const st = START + i * STEP; if (t0 >= st) { idx = i; prog = clamp((t0 - st) / SW); } }
+  const x = o.x, y = o.y, w = 832 * HERO_S, h = 1248 * HERO_S;
+  ctx.save(); ctx.translate(FOCUS.x, FOCUS.y); ctx.scale(kz, kz); ctx.translate(-FOCUS.x, -FOCUS.y);
+  ctx.globalAlpha = a;
+  ctx.save(); ctx.shadowColor = 'rgba(40,0,20,0.45)'; ctx.shadowBlur = 40; ctx.shadowOffsetY = 12; ctx.fillStyle = '#000'; ctx.fillRect(x, y, w, h); ctx.restore();
+  ctx.drawImage(IMG[seq[idx]], x, y, w, h);
+  const sy = y + h * prog;
+  if (prog > 0) {
+    ctx.save(); ctx.beginPath(); ctx.rect(x, y, w, sy - y); ctx.clip(); ctx.drawImage(IMG[seq[idx + 1]], x, y, w, h); ctx.restore();
+    if (prog < 1) {
+      ctx.globalCompositeOperation = 'lighter';
+      const lg = ctx.createLinearGradient(0, sy - 90, 0, sy + 6);
+      lg.addColorStop(0, 'rgba(200,245,58,0)'); lg.addColorStop(1, `rgba(200,245,58,${0.55 * a})`);
+      ctx.fillStyle = lg; ctx.fillRect(x, sy - 90, w, 96);
+      ctx.fillStyle = `rgba(230,255,140,${a})`; ctx.fillRect(x - 24, sy - 2, w + 48, 4);
+      ctx.globalCompositeOperation = 'source-over';
+    }
+  }
+  ctx.strokeStyle = `rgba(200,245,58,${0.9 * a})`; ctx.lineWidth = 3; ctx.strokeRect(x - 1.5, y - 1.5, w + 3, h + 3);
+  ctx.lineWidth = 5;
+  for (const [cx, cy, dx, dy] of [[x, y, 1, 1], [x + w, y, -1, 1], [x, y + h, 1, -1], [x + w, y + h, -1, -1]]) {
+    ctx.beginPath(); ctx.moveTo(cx - dx * 8, cy + dy * 30); ctx.lineTo(cx - dx * 8, cy - dy * 8); ctx.lineTo(cx + dx * 30, cy - dy * 8); ctx.stroke();
+  }
+  ctx.restore();
+  const cur = prog >= 1 ? idx + 1 : idx, gapX = 250, x0 = 960 - gapX * 1.5;
+  for (let i = 0; i < 4; i++) {
+    const on = i === cur || (i === idx + 1 && prog > 0 && prog < 1);
+    label((i ? '→ ' : '') + names[i], x0 + i * gapX, 1012, a * (on ? 1 : 0.55), 17, !on);
+  }
+}
+
+function badge(text, a, size = 28) { label(text, 960, 70, a, size, false); }
+function grainAndVignette(dim) {
+  ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1; ctx.fillStyle = GRAIN; ctx.fillRect(0, 0, W, H);
+  const v = ctx.createRadialGradient(960, 580, 380, 960, 560, 1250);
+  v.addColorStop(0, `rgba(30,6,20,${dim * 0.55})`); v.addColorStop(0.45, `rgba(30,6,20,${0.06 + dim * 0.6})`); v.addColorStop(1, `rgba(30,6,20,${0.32 + dim * 0.4})`);
+  ctx.fillStyle = v; ctx.fillRect(0, 0, W, H); ctx.restore();
+}
+
+// ---------- Auto Reel V2 (24s) ----------
+const REEL_EVENTS = [
+  { type: 'starry', t: 0.7 }, { type: 'squint', t: 2.1 }, { type: 'wink', t: 3.2 },
+  { type: 'blink', t: 4.9 }, { type: 'blink', t: 7.2 },
+  { type: 'blink', t: 14.6 }, { type: 'happy', t: 15.4 }, { type: 'blink', t: 17.1 },
+  { type: 'starry', t: 18.6 }, { type: 'happy', t: 20.1 }, { type: 'squint', t: 21.5 }, { type: 'blink', t: 22.75 }, { type: 'wink', t: 23.0 },
+];
+const REEL_CASTS = [0.75, 2.2, 15.5, 18.7, 21.6];
+const REEL_BURST_T = [1.15, 19.1, 22.0];
+const REEL_HOPS = [0.45, 18.75, 21.35];        // Act 1 hook hop + Act 5 X-ray hop + laugh hop
+const reelCam = t => {
+  if (t < 4.2) return { x: track(t, [[0, -150], [2.0, 150], [4.2, 30]]), y: -16 * Math.sin(Math.PI * t / 4.2), z: track(t, [[0, 36], [2.6, 171], [4.2, 70]]) };   // V6: orbital sway + dolly 1.04x->1.22x->settle
+  if (t < 8.0) { const u = easeIO((t - 4.2) / 0.9), v = easeIO((t - 7.3) / 0.7); return { x: lerp(30, 0, u), y: 0, z: lerp(70, 20, u) * (1 - v) }; }
+  if (t < 18.2) return { x: 0, y: 0, z: 0 };
+  const u = (t - 18.2) / 5.8; return { x: 130 * Math.sin(u * Math.PI * 1.5), y: -18 * Math.sin(u * Math.PI), z: 170 * easeIO(u) + 90 * win(t, 21.0, 24.6, 0.9, 0.5) };
+};
+function reelCtl(t) {
+  const cs = castState(t, REEL_CASTS), as = actState(t, REEL_EVENTS);
+  return {
+    rigAmp: 1 - win(t, 7.9, 13.5, 0.3, 0.5),
+    wave: t < 4.2 ? 0.8 : t < 8.0 ? 0.35 : t < 18.2 ? 0.55 : 0.9,
+    track: t >= 18.2 ? clamp(reelCam(t).x / 140, -1, 1) : 0,
+    cast: cs.cast, waveArc: cs.waveArc, tilt: as.tilt, dy: as.dy, joy: as.joy, hop: hopState(t, REEL_HOPS),
+  };
+}
+let sim = newSim(), simFn = null;
+function simTo(s, t, fn) { if (simFn !== fn || t < s.t - 1e-9) { sim = newSim(); simFn = fn; s = sim; } stepSim(s, t, fn); return s; }
+const reelBursts = o => REEL_BURST_T.map(bt => { const p = starStage(bt, reelCtl, o); return { t: bt, x: p[0], y: p[1] }; });
+
+function renderFlat(t, cam, s, ctl, face, o, ctlFn, bursts, studioA = 1, skel = 0) {
+  drawPlane(PL('S0'), cam, t, studioA); drawPlane(PL('S1'), cam, t, studioA); drawPlane(PL('S2'), cam, t, studioA);
+  drawHero(t, s, pose(t, ctl), face, cam, o, ctl, skel);
+  drawParticles(t, ctlFn, o, bursts);
+  drawPlane(PL('S3'), cam, t, studioA);
+}
+
+function renderReel(t) {
+  t = clamp(t, 0, REEL_LEN);
+  const cam = reelCam(t), ctl = reelCtl(t), o = heroOrigin();
+  const s = simTo(sim, t, reelCtl);
+  const face = faceParams(t, REEL_EVENTS, ctl);
+  ctx = mainCtx; ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+  ctx.fillStyle = '#f3dcd8'; ctx.fillRect(0, 0, W, H);
+  // Act 3 tracks
+  const e3 = t >= 8.0 && t < 13.5 ? easeIO((t - 8.3) / 1.3) * (1 - easeIO((t - 12.2) / 0.9)) : 0;
+  const yaw3 = t >= 8.0 && t < 13.5 ? track(t, [[8.1, 0], [9.5, -36], [12.0, -24], [13.2, 0]]) : 0;
+  const pitch3 = t >= 8.0 && t < 13.5 ? track(t, [[8.1, 0], [9.5, 11], [12.0, 11], [13.2, 0]]) : 0;
+  // Act 4 tracks
+  const e4 = t >= 13.5 && t < 18.2 ? easeIO((t - 13.8) / 1.2) * (1 - easeIO((t - 16.9) / 1.0)) : 0;
+  const yaw4 = t >= 13.5 && t < 18.2 ? track(t, [[13.6, 0], [15.0, 40], [16.9, 30], [18.1, 0]]) : 0;
+  const pitch4 = t >= 13.5 && t < 18.2 ? track(t, [[13.6, 0], [15.0, 10], [16.9, 10], [18.1, 0]]) : 0;
+  const bursts = reelBursts(o);
+  if (e3 > 0 || Math.abs(yaw3) > 0.01 || pitch3 > 0.01) {
+    const studioA = 1 - win(t, 8.0, 13.5, 0.7, 0.8);
+    paperBackdrop(1);
+    drawPlane(PL('S0'), cam, t, studioA); drawPlane(PL('S1'), cam, t, studioA); drawPlane(PL('S2'), cam, t, studioA);
+    const si = t >= 9.4 && t < 12.4 ? Math.floor((t - 9.4) / 0.5) % 6 : 0;
+    drawCharStack(t, e3, yaw3, pitch3, EXPR[EXPR_LIST[si][1]], si, o);
+    drawPlane(PL('S3'), cam, t, studioA);
+  } else if (e4 > 0 || Math.abs(yaw4) > 0.01 || pitch4 > 0.01) {
+    paperBackdrop(1);
+    renderSceneLayers(t, cam, () => { drawHero(t, s, pose(t, ctl), face, cam, o, ctl); drawParticles(t, reelCtl, o, bursts); });
+    drawSceneStack(t, e4, yaw4, pitch4);
+  } else renderFlat(t, cam, s, ctl, face, o, reelCtl, bursts, 1, win(t, 18.5, 20.6, 0.35, 0.35));
+  const pa = win(t, 4.25, 8.0, 0.45, 0.4), dim = 0.85 * win(t, 4.2, 8.05, 0.5, 0.45);
+  grainAndVignette(dim);
+  if (pa > 0) drawPerception(t - 4.25, pa, o, F / (F - cam.z));
+  badge('1 Static Art  →  Nano Banana 3 Layers  →  Live2D + 2.5D Depth', win(t, 0.3, 4.1, 0.5, 0.4));
+  badge('Pixel-Locked 3D Perception · Nano Banana 3', win(t, 4.4, 8.0, 0.4, 0.4));
+  badge('Character Paper-Cut Shadowbox · Native RGBA Layers + 6 Expressions', win(t, 8.4, 13.4, 0.5, 0.5));
+  badge('2.5D Window-Portal Shadowbox · 4 Depth Planes + Live2D Focal Plane', win(t, 13.9, 18.1, 0.5, 0.5));
+  badge('X-Ray · Full-Body Skeleton · 2-Bone IK Arms & Legs · Cloth Mesh', win(t, 18.55, 20.6, 0.35, 0.35));
+  if (t > 18.2) label('Inspired by live2d-forge & banana3-25d-parallax', 960, 1040, 0.8 * win(t, 19.0, 24.5, 0.8, 0.5), 15, true);
+}
+
+// ---------- interactive modes ----------
+const mouse = { x: 0, y: 0, sx: 0, sy: 0 };
+const liveEvents = [], liveCasts = [], liveBursts = [], liveHops = [];
+let skelOn = false;
+for (let i = 0; i < 400; i++) liveEvents.push({ type: 'blink', t: 1.5 + i * 3.1 + hash(i) * 1.6 });
+let clock = 0, modeStart = 0, liveSim = newSim();
+function liveCtl(t) {
+  const cs = castState(t, liveCasts), as = actState(t, liveEvents);
+  return { rigAmp: 1, wave: 0.75, track: mouse.sx * 0.9, cast: cs.cast, waveArc: cs.waveArc, tilt: as.tilt, dy: as.dy, joy: as.joy, hop: hopState(t, liveHops) };
+}
+function liveFrame(t, camOverride) {
+  const cam = camOverride || { x: mouse.sx * 110, y: mouse.sy * 40, z: 30 };
+  stepSim(liveSim, t, liveCtl);
+  return { cam, ctl: liveCtl(t), face: faceParams(t, liveEvents, liveCtl(t)), o: heroOrigin() };
+}
+function renderLive(t) {
+  const f = liveFrame(t);
+  ctx = mainCtx; ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1;
+  renderFlat(t, f.cam, liveSim, f.ctl, f.face, f.o, liveCtl, liveBursts, 1, skelOn ? 1 : 0);
+  grainAndVignette(0);
+}
+function renderCharMode(t) {
+  const e = easeIO((t - modeStart) / 1.4), o = heroOrigin();
+  ctx = mainCtx; ctx.setTransform(1, 0, 0, 1, 0, 0); paperBackdrop(1);
+  const si = Math.floor((t - modeStart) / 0.8) % 6;
+  drawCharStack(t, e, lerp(0, -30, e) + mouse.sx * 10, lerp(0, 11, e) - mouse.sy * 5, EXPR[EXPR_LIST[si][1]], si, o);
+  grainAndVignette(0);
+  badge('Character Paper-Cut Shadowbox · Native RGBA Layers + 6 Expressions', e);
+}
+function renderSceneMode(t) {
+  const e = easeIO((t - modeStart) / 1.4), f = liveFrame(t, { x: 0, y: 0, z: 0 });
+  ctx = mainCtx; ctx.setTransform(1, 0, 0, 1, 0, 0); paperBackdrop(1);
+  renderSceneLayers(t, f.cam, () => { drawHero(t, liveSim, pose(t, f.ctl), f.face, f.cam, f.o, f.ctl, skelOn ? 1 : 0); drawParticles(t, liveCtl, f.o, liveBursts); });
+  drawSceneStack(t, e, lerp(0, 34, e) + mouse.sx * 10, lerp(0, 10, e) - mouse.sy * 5);
+  grainAndVignette(0);
+  badge('2.5D Window-Portal Shadowbox · 4 Depth Planes + Live2D Focal Plane', e);
+}
+function renderPerceptionMode(t) {
+  const o = heroOrigin(), cam = { x: 0, y: 0, z: 60 };
+  ctx = mainCtx; ctx.setTransform(1, 0, 0, 1, 0, 0);
+  for (const p of PLANES) drawPlane(p, cam, t);
+  grainAndVignette(0.8);
+  drawPerception((t - modeStart) % 4.4, 1, o, F / (F - cam.z));
+  badge('Pixel-Locked 3D Perception · Nano Banana 3', 1);
+}
+
+function triggerExpression(type, withCast) {
+  liveEvents.push({ type, t: clock });
+  if (withCast) {
+    liveCasts.push(clock);
+    const p = starStage(clock + 0.35, liveCtl, heroOrigin());
+    liveBursts.push({ t: clock + 0.35, x: p[0], y: p[1] });
+    if (liveBursts.length > 24) liveBursts.splice(0, 2);
+  }
+}
+window.__poseQA = i => {
+  const t = 5.0, o = heroOrigin(), cam = { x: 0, y: 0, z: 140 };
+  const base = { rigAmp: 1, wave: 0.6, track: 0, cast: 0, waveArc: 0, tilt: 0, dy: 0, joy: 0 };
+  const P = [
+    { ov: { px: -6, py: 2, air: 0, land: 0, wave: 0, heelL: 0, heelR: 1 }, ev: [], hem: [2, 0] },
+    { ov: { px: 0, py: 9, air: 0, land: 0, wave: 0, heelL: 0, heelR: 0 }, cast: 0.15, ev: [], hem: [12, 30] },
+    { ov: { px: 0, py: -23, air: 1, land: 0, wave: 1, heelL: 0, heelR: 0 }, cast: 1, waveArc: 0.6, ev: [{ type: 'starry', t: t - 0.5 }], hem: [-20, -60], skel: 1 },
+    { ov: { px: 3, py: 6, air: 0, land: 1, wave: 1, heelL: 0, heelR: 0 }, ev: [{ type: 'wink', t: t - 0.4 }], hem: [0, 60] },
+  ][i];
+  const c = { ...base, ov: P.ov, cast: P.cast || 0, waveArc: P.waveArc || 0 };
+  const as = actState(t, P.ev); c.tilt = as.tilt; c.dy = as.dy;
+  const s = newSim(); s.hemY.a = P.hem[0]; s.hemY.v = P.hem[1]; s.earL.a = i === 2 ? 14 : 0; s.earR.a = i === 2 ? -10 : 0;
+  ctx = mainCtx; ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1;
+  drawPlane(PL('S0'), cam, t); drawPlane(PL('S1'), cam, t); drawPlane(PL('S2'), cam, t);
+  drawHero(t, s, pose(t, c), faceParams(t, P.ev, c), cam, o, c, P.skel || 0);
+  drawPlane(PL('S3'), cam, t);
+  grainAndVignette(0);
+  badge(['(a) Weight Shift Left + Heel Pop', '(b) Crouch Anticipation', '(c) Mid-Air Magic Hop · Skeleton & Cloth Mesh ON', '(d) Soft Landing + Left-Hand Wave + Wink'][i], 1, 30);
+  return true;
+};
+window.__renderAt = t => { mode = 'reel'; renderReel(t); return true; };
+window.__setMode = m => setMode(m);
+function setMode(m) {
+  mode = m; modeStart = clock;
+  document.querySelectorAll('#hud button[data-mode]').forEach(b => b.classList.toggle('on', b.dataset.mode === m));
+}
+document.querySelectorAll('#hud button[data-mode]').forEach(b => b.addEventListener('click', ev => { ev.stopPropagation(); setMode(b.dataset.mode); }));
+const skelBtn = document.getElementById('skel');
+const toggleSkel = () => { skelOn = !skelOn; skelBtn.classList.toggle('on', skelOn); };
+skelBtn.addEventListener('click', ev => { ev.stopPropagation(); toggleSkel(); });
+canvas.addEventListener('pointermove', ev => {
+  const r = canvas.getBoundingClientRect();
+  mouse.x = ((ev.clientX - r.left) / r.width) * 2 - 1; mouse.y = ((ev.clientY - r.top) / r.height) * 2 - 1;
+});
+canvas.addEventListener('click', ev => {
+  if (mode !== 'live') return;
+  const r = canvas.getBoundingClientRect();
+  const seq = ['starry', 'happy', 'squint', 'wink'], type = seq[liveCasts.length % seq.length];
+  triggerExpression(type, true); liveHops.push(clock - 0.1);
+  liveBursts.push({ t: clock, x: (ev.clientX - r.left) / r.width * W, y: (ev.clientY - r.top) / r.height * H });
+});
+window.addEventListener('keydown', ev => {               // 1-6: Neutral · Blink · Wink · Happy · Starry · Squint · S: skeleton · H: hop
+  if (ev.key === 's' || ev.key === 'S') { toggleSkel(); return; }
+  if (ev.key === 'h' || ev.key === 'H') { liveHops.push(clock); return; }
+  const i = '123456'.indexOf(ev.key); if (i < 0) return;
+  if (mode !== 'live') setMode('live');
+  const type = EXPR_LIST[i][1];
+  if (type === 'neutral') { liveCasts.push(clock); return; }
+  triggerExpression(type, i >= 3);
+});
+
+let last = null;
+function loop(now) {
+  requestAnimationFrame(loop);
+  if (window.__capture) return;
+  const dt = last == null ? 1 / 60 : Math.min(0.1, (now - last) / 1000); last = now;
+  clock += dt;
+  mouse.sx += (mouse.x - mouse.sx) * clamp(dt * 4); mouse.sy += (mouse.y - mouse.sy) * clamp(dt * 4);
+  if (mode === 'live') renderLive(clock);
+  else if (mode === 'char') renderCharMode(clock);
+  else if (mode === 'scene') renderSceneMode(clock);
+  else if (mode === 'perception') renderPerceptionMode(clock);
+  else renderReel((clock - modeStart) % REEL_LEN);
+}
+window.__ready.then(() => { setMode(mode); requestAnimationFrame(loop); }).catch(err => console.error(err));
+})();
+</script>
+</body>
+</html>
